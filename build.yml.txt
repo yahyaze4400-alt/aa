@@ -1,0 +1,83 @@
+name: Build commonLuke
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Extract ZIP & Apply Patches
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw "Ana dizinde .zip dosyasi bulunamadi!" }
+          Write-Host "Zip bulundu: $($zip.Name)"
+          Expand-Archive -Path $zip.FullName -DestinationPath extracted -Force
+
+          $cmake = Get-ChildItem -Path extracted -Recurse -Filter CMakeLists.txt |
+                   Where-Object { (Get-Content $_.FullName -Raw) -match 'project\(sonoyuncu_jni' } |
+                   Select-Object -First 1
+          if (-not $cmake) { throw "CMakeLists.txt bulunamadi!" }
+          $srcDir = $cmake.DirectoryName
+          Write-Host "Kaynak dizin: $srcDir"
+          "SRC_DIR=$srcDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          # 1) Sabit JDK 21.0.12 yolunu duzelt
+          $nativeCmake = Join-Path $srcDir "native/CMakeLists.txt"
+          $content = Get-Content $nativeCmake -Raw
+          $content = $content -replace 'set\(proxy_jdk "C:/Program Files/Java/jdk-21\.0\.12/bin"\)\r?\nif\(NOT EXISTS "\$\{proxy_jdk\}/javac\.exe" OR NOT EXISTS "\$\{proxy_jdk\}/jar\.exe"\)\r?\n\s*message\(FATAL_ERROR "[^"]+"\)\r?\nendif\(\)\r?\nset\(packet_javac "\$\{proxy_jdk\}/javac\.exe"\)\r?\nset\(packet_jar "\$\{proxy_jdk\}/jar\.exe"\)',
+            "set(packet_javac `"`${Java_JAVAC_EXECUTABLE}`")`nset(packet_jar `"`${Java_JAR_EXECUTABLE}`")"
+          Set-Content $nativeCmake -Value $content -NoNewline
+
+          # 2) Sifreyi 1234 yap
+          $cipherJson = Join-Path $srcDir "loader/payload-cipher.json"
+          @'
+          {
+            "password_sha256": "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4",
+            "salt": "332cf5f13518513ce9efa9db1affa2ef",
+            "nonce": "1db6668a8a04d968750f6e4f",
+            "iterations": 180000
+          }
+          '@ | Set-Content $cipherJson
+
+          # 3) Key sormadan otomatik yuklemesi icin LoaderUi.cpp'yi yama
+          $uiCpp = Join-Path $srcDir "loader/src/LoaderUi.cpp"
+          $uiContent = Get-Content $uiCpp -Raw
+          $uiContent = $uiContent -replace 'if \(state\.progressStarted < 0\.0 && submitted && state\.accessKey\[0\] != ''\\0''\) \{\s*state\.progressStarted = elapsed;\s*std::string accessKey\(state\.accessKey\.data\(\)\);',
+            "if (state.progressStarted < 0.0) {`n        state.progressStarted = elapsed;`n        std::string accessKey = `"1234`";"
+          Set-Content $uiCpp -Value $uiContent -NoNewline
+
+      - name: Configure CMake
+        run: |
+          cmake -S "${{ env.SRC_DIR }}" -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Loader EXE
+        run: |
+          cmake --build build --config Release --target aoki_loader
+
+      - name: Upload EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: commonLukeLoader
+          path: build/bin/commonLukeLoader.exe
